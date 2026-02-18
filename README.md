@@ -79,6 +79,14 @@ START → classify → eval_gate ─── confidence ≥ threshold ──→ fi
 - **Human review** (Section 4): `interrupt()` surfaces the proposed tier, confidence, and reasoning. The reviewer confirms or overrides. `Command(resume=...)` continues the graph.
 - **Tracing** (Section 5): Every classification, routing decision, and reviewer action is captured in LangSmith. Audit any decision. Detect confidence drift over time.
 
+### Auto-approved trace (C003 — high confidence)
+
+![LangSmith trace for C003 showing classify, eval_gate, route_after_eval, and finalize nodes](tutorial/assets/traces.png)
+
+### Interrupted trace (C006 — flagged for human review)
+
+![LangSmith trace for C006 showing classify, eval_gate, route_after_eval, and human_review nodes with interrupt boundary](tutorial/assets/trace2.png)
+
 ## LangSmith Evaluation (Section 3)
 
 Section 3 replaces guesswork with data. Instead of hardcoding a confidence threshold, you:
@@ -87,6 +95,14 @@ Section 3 replaces guesswork with data. Instead of hardcoding a confidence thres
 2. **Define custom evaluators** — `tier_accuracy` (did it get the right tier?) and `confidence_calibration` (does confidence track correctness?)
 3. **Run an experiment** — `langsmith.evaluation.evaluate()` scores every prediction
 4. **Sweep thresholds** — find the one that catches the most misclassifications with the fewest unnecessary flags
+
+### Labeled dataset in LangSmith
+
+![LangSmith dataset showing 10 contact examples with reference output tiers](tutorial/assets/examples.png)
+
+### Experiment results with custom evaluators
+
+![LangSmith experiment results showing tier_accuracy and confidence_calibration scores per contact, with color-coded pass/fail](tutorial/assets/dataset.png)
 
 ```
 | Threshold | Auto-approved | Flagged | Misclass. caught | Misclass. leaked |
