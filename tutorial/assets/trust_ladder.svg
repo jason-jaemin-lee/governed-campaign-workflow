@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 620" width="680" height="620">
+  <defs>
+    <style>
+      @keyframes pulse-border {
+        0%   { stroke-dashoffset: 0; opacity: 1; }
+        50%  { stroke-dashoffset: 16; opacity: 0.55; }
+        100% { stroke-dashoffset: 32; opacity: 1; }
+      }
+      @keyframes pulse-glow {
+        0%   { opacity: 1; }
+        50%  { opacity: 0.5; }
+        100% { opacity: 1; }
+      }
+      @keyframes badge-ring {
+        0%   { r: 22; opacity: 0.35; }
+        50%  { r: 28; opacity: 0; }
+        100% { r: 22; opacity: 0.35; }
+      }
+      .heading {
+        font-family: 'Manrope', 'Inter', system-ui, -apple-system, sans-serif;
+        font-weight: 700;
+      }
+      .subtitle {
+        font-family: 'Manrope', 'Inter', system-ui, -apple-system, sans-serif;
+        font-weight: 600;
+      }
+      .body {
+        font-family: 'Inter', system-ui, -apple-system, sans-serif;
+        font-weight: 400;
+      }
+      .label {
+        font-family: 'Inter', system-ui, -apple-system, sans-serif;
+        font-weight: 600;
+      }
+      .badge-text {
+        font-family: 'Manrope', 'Inter', system-ui, -apple-system, sans-serif;
+        font-weight: 700;
+      }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect width="680" height="620" rx="12" fill="#FFFFFF"/>
+
+  <!-- Title -->
+  <text x="340" y="42" text-anchor="middle" class="heading" fill="#1A1A1A" font-size="20">Trust Ladder</text>
+  <text x="340" y="62" text-anchor="middle" class="body" fill="#4A4A4A" font-size="12">Progression of human-AI trust in workflow automation</text>
+
+  <!-- ============================================================ -->
+  <!-- VERTICAL CONNECTING LINE (behind badges)                      -->
+  <!-- runs from Stage 1 badge center (y=510) to Stage 4 badge (y=120) -->
+  <!-- ============================================================ -->
+  <line x1="56" y1="130" x2="56" y2="510" stroke="#D0D0D0" stroke-width="2"/>
+
+  <!-- ============================================================ -->
+  <!-- STAGE 1 (bottom) — Manual                                     -->
+  <!-- ============================================================ -->
+  <g transform="translate(0, 460)">
+    <!-- Card background -->
+    <rect x="90" y="16" width="570" height="98" rx="8" fill="#F5F5F5"/>
+
+    <!-- Badge -->
+    <circle cx="56" cy="50" r="22" fill="#E0E0E0"/>
+    <text x="56" y="55" text-anchor="middle" class="badge-text" fill="#666666" font-size="15">1</text>
+
+    <!-- Hand / person icon -->
+    <g transform="translate(114, 32)" fill="none" stroke="#999999" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <!-- simplified hand icon -->
+      <path d="M8 18 V10 C8 8.9 8.9 8 10 8 C11.1 8 12 8.9 12 10 V6 C12 4.9 12.9 4 14 4 C15.1 4 16 4.9 16 6 V5 C16 3.9 16.9 3 18 3 C19.1 3 20 3.9 20 5 V7 C20 5.9 20.9 5 22 5 C23.1 5 24 5.9 24 7 V18 C24 23 20 27 16 27 C12 27 8 23 8 18Z"/>
+    </g>
+
+    <!-- Text content -->
+    <text x="152" y="42" class="heading" fill="#1A1A1A" font-size="16">Manual</text>
+    <text x="152" y="60" class="subtitle" fill="#4A4A4A" font-size="12">Human does everything</text>
+    <text x="152" y="82" class="body" fill="#4A4A4A" font-size="11.5">Manual classification, manual review, manual routing</text>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- STAGE 2 — Guarded Automation (CURRENT STAGE)                  -->
+  <!-- ============================================================ -->
+  <g transform="translate(0, 320)">
+    <!-- Highlighted card background -->
+    <rect x="90" y="6" width="570" height="112" rx="8" fill="rgba(15,157,122,0.08)"/>
+
+    <!-- Animated dashed border -->
+    <rect x="90" y="6" width="570" height="112" rx="8"
+          fill="none" stroke="#0F9D7A" stroke-width="1.8"
+          stroke-dasharray="8 4"
+          style="animation: pulse-border 2.4s linear infinite;"/>
+
+    <!-- Badge with animated ring -->
+    <circle cx="56" cy="50" r="22" fill="#0F9D7A" style="animation: badge-ring 2.4s ease-in-out infinite;"/>
+    <circle cx="56" cy="50" r="22" fill="#0F9D7A"/>
+    <circle cx="56" cy="50" r="26" fill="none" stroke="#0F9D7A" stroke-width="1.2"
+            style="animation: badge-ring 2.4s ease-in-out infinite;"/>
+    <text x="56" y="55" text-anchor="middle" class="badge-text" fill="#FFFFFF" font-size="15">2</text>
+
+    <!-- Shield + check icon -->
+    <g transform="translate(114, 24)" fill="none" stroke="#0F9D7A" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16 3 L4 8 V16 C4 22.6 9.2 28.7 16 30 C22.8 28.7 28 22.6 28 16 V8 Z" fill="rgba(15,157,122,0.1)"/>
+      <polyline points="10,16 14,20 22,12"/>
+    </g>
+
+    <!-- Text content -->
+    <text x="152" y="38" class="heading" fill="#0F9D7A" font-size="16">Guarded Automation</text>
+    <text x="152" y="56" class="subtitle" fill="#4A4A4A" font-size="12">Eval gates + Human-in-the-loop</text>
+    <text x="152" y="78" class="body" fill="#4A4A4A" font-size="11.5">LLM classifies, eval gate checks confidence, human reviews flagged cases</text>
+
+    <!-- "Current tutorial stage" marker -->
+    <g transform="translate(470, 94)">
+      <rect x="0" y="0" width="170" height="22" rx="11" fill="none" stroke="#0F9D7A" stroke-width="1.2"
+            stroke-dasharray="4 3"
+            style="animation: pulse-border 1.8s linear infinite;"/>
+      <circle cx="14" cy="11" r="4" fill="#0F9D7A" style="animation: pulse-glow 1.8s ease-in-out infinite;"/>
+      <text x="24" y="15.5" class="label" fill="#0F9D7A" font-size="10.5">Current tutorial stage</text>
+    </g>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- STAGE 3 — Supervised Autonomy                                 -->
+  <!-- ============================================================ -->
+  <g transform="translate(0, 190)">
+    <!-- Card background -->
+    <rect x="90" y="16" width="570" height="98" rx="8" fill="#F5F5F5"/>
+
+    <!-- Badge -->
+    <circle cx="56" cy="50" r="22" fill="#E0E0E0"/>
+    <text x="56" y="55" text-anchor="middle" class="badge-text" fill="#666666" font-size="15">3</text>
+
+    <!-- Eye / audit icon -->
+    <g transform="translate(114, 32)" fill="none" stroke="#999999" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2 14 C5 7 10 4 16 4 C22 4 27 7 30 14 C27 21 22 24 16 24 C10 24 5 21 2 14Z"/>
+      <circle cx="16" cy="14" r="5"/>
+    </g>
+
+    <!-- Text content -->
+    <text x="152" y="42" class="heading" fill="#1A1A1A" font-size="16">Supervised Autonomy</text>
+    <text x="152" y="60" class="subtitle" fill="#4A4A4A" font-size="12">Auto-approve with trace audit</text>
+    <text x="152" y="82" class="body" fill="#4A4A4A" font-size="11.5">LLM classifies and routes automatically, humans audit via LangSmith traces</text>
+  </g>
+
+  <!-- ============================================================ -->
+  <!-- STAGE 4 (top) — Full Autonomy                                 -->
+  <!-- ============================================================ -->
+  <g transform="translate(0, 80)">
+    <!-- Card background -->
+    <rect x="90" y="16" width="570" height="98" rx="8" fill="#F5F5F5"/>
+
+    <!-- Badge -->
+    <circle cx="56" cy="50" r="22" fill="#E0E0E0"/>
+    <text x="56" y="55" text-anchor="middle" class="badge-text" fill="#666666" font-size="15">4</text>
+
+    <!-- Bolt / automation icon -->
+    <g transform="translate(114, 32)" fill="none" stroke="#999999" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <polygon points="18,2 6,16 16,16 14,30 26,14 16,14"/>
+    </g>
+
+    <!-- Text content -->
+    <text x="152" y="42" class="heading" fill="#1A1A1A" font-size="16">Full Autonomy</text>
+    <text x="152" y="60" class="subtitle" fill="#4A4A4A" font-size="12">Policy-driven, human-on-exception</text>
+    <text x="152" y="82" class="body" fill="#4A4A4A" font-size="11.5">Automated end-to-end, humans intervene only on policy violations</text>
+  </g>
+
+  <!-- Directional arrow at top of connecting line -->
+  <polygon points="56,118 50,130 62,130" fill="#D0D0D0"/>
+
+  <!-- Vertical "Increasing" label alongside the connecting line -->
+  <text x="20" y="340" text-anchor="middle" class="body" fill="#AAAAAA" font-size="10"
+        transform="rotate(-90, 20, 340)">Increasing autonomy &amp; trust</text>
+</svg>

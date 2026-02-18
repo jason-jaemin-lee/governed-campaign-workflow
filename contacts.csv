@@ -1,0 +1,11 @@
+contact_id,name,company,title,annual_revenue,employee_count,last_activity_days,deal_stage,source_channel,notes
+C001,Sarah Chen,Meridian Analytics,VP of Engineering,12000000,340,3,evaluation,inbound_demo,"Enterprise prospect, expanding data team"
+C002,Marcus Johnson,TechFlow Inc,Director of Operations,8500000,185,7,qualification,webinar,"Interested in workflow automation"
+C003,Priya Sharma,DataNova Solutions,CTO,45000000,920,1,negotiation,partner_referral,"Strategic account, multi-year potential"
+C004,James O'Brien,Coastal Retail Group,Marketing Manager,3200000,95,14,discovery,content_download,"SMB segment, downloaded whitepaper"
+C005,Elena Rodriguez,FreshScale Startup,Founder & CEO,750000,12,2,evaluation,inbound_demo,"Early-stage but high engagement, VC-backed"
+C006,David Kim,,Senior Analyst,,,45,discovery,cold_outbound,"Missing company and revenue data"
+C007,Rachel Foster,Quantum Logistics,VP of Sales,28000000,610,5,qualification,event_booth,"Large enterprise, but title suggests limited technical authority"
+C008,Tom Bradley,NexGen AI,Head of AI,5200000,150,30,stalled,organic_search,"Last activity 30 days ago, was in active pipeline"
+C009,Aisha Patel,GlobalTech Partners,Procurement Specialist,95000000,4200,10,negotiation,partner_referral,"Massive company but procurement role typically not decision-maker"
+C010,,,,,0,,,,""

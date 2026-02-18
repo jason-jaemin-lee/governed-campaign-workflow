@@ -1,0 +1,1091 @@
+---
+title: "Building a Governed Campaign Workflow with LangGraph"
+description: "A production-bridge tutorial: from a naive LLM call to a governed pipeline with eval gates, human-in-the-loop review, and LangSmith tracing."
+---
+
+# Building a Governed Campaign Workflow with LangGraph
+
+A production-bridge tutorial designed to reduce drop-off between quickstart fluency and deployable confidence.
+
+---
+
+## Section 0: Orientation
+
+:::note[Learning Objectives]
+**You will learn:** What this tutorial builds, who it is for, and the progression from naive to governed.
+
+**You should be able to:** Describe the 5-stage evolution of the workflow and identify which stage matches your current needs.
+
+**Check yourself:** Can you name the three governance mechanisms added across Sections 3-5?
+:::
+
+### What you are building
+
+This tutorial walks you through building a **contact classification pipeline for sales outreach** -- the kind of workflow that sales operations teams use to prioritize leads across tiers like "Enterprise - High Priority," "Mid-Market," and "Nurture/Low Priority."
+
+You will start with a single LLM call that gets the job done most of the time, then progressively layer on the mechanisms that make it trustworthy enough for production:
+
+1. **Section 1 -- Naive Classifier:** A single `ChatOpenAI` call with an unstructured prompt. Fast to build, unreliable to ship.
+2. **Section 2 -- StateGraph Refactor:** The same logic restructured as a LangGraph `StateGraph` with typed state, Pydantic-validated output, and discrete nodes.
+3. **Section 3 -- Eval Gate + LangSmith Evaluation:** A labeled dataset, custom evaluators, and a LangSmith evaluation experiment that calibrate a confidence threshold for the eval gate -- data-driven, not hardcoded.
+4. **Section 4 -- Human-in-the-Loop:** LangGraph's `interrupt()` and `Command(resume=...)` primitives pause the workflow for human review and resume it with the reviewer's decision.
+5. **Section 5 -- LangSmith Tracing:** Observability via LangSmith traces so you can audit every classification, monitor confidence drift, and debug failures in production.
+
+Each section builds on the previous one. By the end, you will have a workflow with **three governance mechanisms**: an eval gate (Section 3), human-in-the-loop review (Section 4), and trace-based observability (Section 5).
+
+### Who this is for
+
+You have completed a LangChain quickstart. You can call an LLM, maybe chain a prompt together. But when you try to move something into production, the gap feels enormous. This tutorial bridges that gap.
+
+Three audience tracks through the same material:
+
+- **Vibe coders:** Run `governed_campaign_workflow.py` first, see the output, then come back here to understand why it works. The collapsible block below is for you.
+- **Learning developers:** Read Section 1 through Section 5 in order. Every code block is explained before and after it appears.
+- **Intermediate+ engineers:** Skim the code, focus on the "Why this matters" callouts and the Failure Mode Catalog in Section 5.5. You are here for the design rationale.
+
+### The trust ladder
+
+The diagram below illustrates the progression of human-AI trust that this tutorial follows. We are building to Stage 2 -- "Guarded Automation" -- where the LLM does the classification, an eval gate checks its work, and a human reviews the uncertain cases.
+
+![Trust Ladder: Progression from manual classification through guarded automation to full autonomy](assets/trust_ladder.svg)
+
+Stages 3 and 4 (Supervised Autonomy and Full Autonomy) are beyond this tutorial's scope, but the observability layer in Section 5 sets the foundation for reaching them.
+
+---
+
+<details>
+<summary>Full runnable code (for learning-by-doing readers)</summary>
+
+If you prefer learning-by-doing, run the full demo first:
+
+```bash
+python governed_campaign_workflow.py
+```
+
+Then come back to Section 1 to understand how it works step by step.
+
+</details>
+
+---
+
+## Section 1: The Naive Classifier
+
+:::note[Learning Objectives]
+**You will learn:** How a single LLM call classifies contacts -- and why that is not enough for production.
+
+**You should be able to:** Identify at least two failure modes in an unstructured LLM classification.
+
+**Check yourself:** Run `section_1_naive.py` and count how many contacts are misclassified. Why did each one fail?
+:::
+
+### The simplest thing that could work
+
+Let's start with the approach most developers reach for first: dump the data into a prompt and ask the LLM to classify it.
+
+Here is the complete naive classifier:
+
+```python
+import csv
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+from langchain_openai import ChatOpenAI
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+TIER_LABELS = [
+    "Enterprise - High Priority",
+    "Enterprise - Standard",
+    "Mid-Market",
+    "SMB",
+    "Nurture/Low Priority",
+]
+
+CSV_PATH = Path(__file__).resolve().parent.parent / "contacts.csv"
+
+LLM = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+```
+
+We use `gpt-4o-mini` with `temperature=0` for deterministic output. The tier labels are defined as a flat list -- there is no schema enforcement yet.
+
+### The classify function
+
+```python
+def classify_contact(row: dict) -> str:
+    """Classify a single contact row into a tier using a naive LLM prompt."""
+
+    # Build a flat text representation of the contact
+    row_text = "\n".join(f"  {key}: {value}" for key, value in row.items())
+
+    prompt = (
+        f"Based on this contact information, classify them into one of these tiers:\n"
+        f"  {', '.join(TIER_LABELS)}\n"
+        f"\n"
+        f"Contact:\n"
+        f"{row_text}\n"
+        f"\n"
+        f"Return only the tier name, nothing else."
+    )
+
+    response = LLM.invoke(prompt)
+    tier = response.content.strip()
+
+    # Normalise: the model sometimes wraps the answer in quotes or adds a period
+    tier = tier.strip('"\'.')
+
+    # If the model hallucinated a label we don't recognise, fall back
+    if tier not in TIER_LABELS:
+        tier = f"[UNRECOGNISED] {tier}"
+
+    return tier
+```
+
+This function takes a dictionary (one CSV row) and returns a string. Notice what is missing:
+
+- **No structured output parsing.** The response is raw text. We strip quotes and hope for the best.
+- **No confidence score.** We have no idea how certain the LLM is about its classification.
+- **No reasoning.** If the classification is wrong, we cannot inspect why.
+- **No guidance on weighting fields.** The prompt does not tell the LLM how to evaluate role authority, deal staleness, or high-potential small companies.
+
+### Running against the dataset
+
+The dataset is a 10-row CSV file with deliberately tricky edge cases:
+
+| Contact ID | Name | Company | Key Challenge |
+|------------|------|---------|---------------|
+| C001 | Sarah Chen | Meridian Analytics | Clean enterprise signal |
+| C002 | Marcus Johnson | TechFlow Inc | Solid mid-market |
+| C003 | Priya Sharma | DataNova Solutions | Clear enterprise, CTO in negotiation |
+| C004 | James O'Brien | Coastal Retail Group | Straightforward SMB |
+| C005 | Elena Rodriguez | FreshScale Startup | Tiny company but VC-backed founder with high engagement |
+| C006 | David Kim | (missing) | Missing company and revenue data |
+| C007 | Rachel Foster | Quantum Logistics | $28M revenue but VP of Sales has limited technical authority |
+| C008 | Tom Bradley | NexGen AI | Deal is stalled, 30 days inactive |
+| C009 | Aisha Patel | GlobalTech Partners | $95M revenue but Procurement Specialist is not a decision-maker |
+| C010 | (empty) | (empty) | Completely empty record |
+
+```python
+def main() -> None:
+    with open(CSV_PATH, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+
+    results: list[dict] = []
+    for row in rows:
+        contact_id = row.get("contact_id", "???")
+        name = row.get("name", "")
+
+        print(f"Classifying {contact_id} ({name or 'unknown'})...", flush=True)
+        tier = classify_contact(row)
+
+        results.append({
+            "contact_id": contact_id,
+            "name": name,
+            "company": row.get("company", ""),
+            "classified_tier": tier,
+        })
+```
+
+### What goes wrong
+
+Run the script and you will see misclassifications on at least four contacts:
+
+| Contact | Expected Tier | Naive Likely Result | Why It Fails |
+|---------|--------------|---------------------|-------------|
+| C005 Elena Rodriguez | Mid-Market | SMB or Nurture/Low Priority | The model fixates on $750K revenue and 12 employees, missing the VC-backed founder with high engagement |
+| C007 Rachel Foster | Enterprise - Standard | Enterprise - High Priority | $28M revenue makes it look like a whale, but VP of Sales has limited technical buying power |
+| C008 Tom Bradley | Nurture/Low Priority | Mid-Market | The model ignores that the deal is stalled and 30 days inactive |
+| C009 Aisha Patel | Enterprise - Standard | Enterprise - High Priority | $95M revenue screams enterprise, but Procurement Specialist is not a decision-maker |
+
+:::note[Why this matters]
+These are not random failures. They are *systematic* -- the naive prompt has no way to encode nuanced business rules about role authority, deal momentum, or startup potential. No amount of prompt tweaking can fix the structural problem: a single unstructured call gives you no visibility into *why* the model chose what it chose, and no mechanism to catch mistakes before they reach your CRM.
+:::
+
+:::tip[Extension challenge]
+Try adding explicit instructions to the prompt about role authority and deal staleness. How many misclassifications can you eliminate through prompt engineering alone? You will hit a ceiling -- that ceiling is what motivates Section 2.
+:::
+
+To run this section:
+
+```bash
+python sections/section_1_naive.py
+```
+
+---
+
+## Section 2: StateGraph Refactor
+
+:::note[Learning Objectives]
+**You will learn:** How to structure an LLM workflow as a LangGraph `StateGraph` with typed state and distinct nodes.
+
+**You should be able to:** Define a `TypedDict` state, create graph nodes, and wire them with edges.
+
+**Check yourself:** After running `section_2_graph.py`, verify that `graph_basic.png` shows exactly 3 nodes in sequence.
+:::
+
+### Why restructure?
+
+The naive classifier in Section 1 is a single function. That is fine for a prototype, but it creates three problems as the workflow grows:
+
+1. **No separation of concerns.** Classification, routing, and output formatting are tangled in one call.
+2. **No typed state.** Data flows as raw dictionaries with no validation. Typos in field names cause silent bugs.
+3. **No extension points.** Adding an eval gate or human review means rewriting the function, not wiring in a new node.
+
+LangGraph's `StateGraph` solves all three. Each step becomes a node. State is a `TypedDict`. Edges are explicit.
+
+### Defining the state
+
+```python
+from typing import Literal
+from langgraph.graph import StateGraph, START, END
+from pydantic import BaseModel, Field
+from typing_extensions import TypedDict
+
+
+class ContactClassification(BaseModel):
+    """Structured classification result from the LLM."""
+
+    tier: Literal[
+        "Enterprise - High Priority",
+        "Enterprise - Standard",
+        "Mid-Market",
+        "SMB",
+        "Nurture/Low Priority",
+    ]
+    confidence: float = Field(description="Confidence score between 0.0 and 1.0")
+    reasoning: str = Field(description="Brief explanation for the classification")
+
+
+class ContactState(TypedDict):
+    """Typed state that flows through the graph."""
+
+    contact: dict
+    classification: str
+    confidence: float
+    reasoning: str
+    needs_review: bool
+```
+
+Two things happened here:
+
+1. **`ContactClassification` is a Pydantic model.** When we call `LLM.with_structured_output(ContactClassification)`, LangChain instructs the model to return JSON that conforms to this schema. No more string-stripping. The model *must* return a valid tier, a confidence float, and a reasoning string.
+
+2. **`ContactState` is a `TypedDict`.** Every node in the graph receives this state and returns a partial update to it. If you misspell a field name, your type checker catches it.
+
+:::note[Why this matters]
+The `confidence` and `reasoning` fields are new. The naive classifier had neither. Structured output gives us the raw material for every governance mechanism in Sections 3-5: the eval gate reads `confidence`, the human reviewer reads `reasoning`, and LangSmith traces capture both.
+:::
+
+### Building the nodes
+
+Each node is a plain Python function that takes state and returns a partial state update:
+
+```python
+def classify(state: ContactState) -> dict:
+    """Classify a contact using the LLM with structured output."""
+    contact = state["contact"]
+
+    row_text = "\n".join(f"  {key}: {value}" for key, value in contact.items())
+
+    prompt = (
+        f"Based on this contact information, classify them into one of these tiers:\n"
+        f"  {', '.join(TIER_LABELS)}\n"
+        f"\n"
+        f"Contact:\n"
+        f"{row_text}\n"
+        f"\n"
+        f"Return the tier, your confidence score (0.0 to 1.0), and brief reasoning."
+    )
+
+    structured_llm = LLM.with_structured_output(ContactClassification)
+    result: ContactClassification = structured_llm.invoke(prompt)
+
+    return {
+        "classification": result.tier,
+        "confidence": result.confidence,
+        "reasoning": result.reasoning,
+    }
+```
+
+The `classify` node calls the LLM with `.with_structured_output()`. The Pydantic model enforces that the response is valid JSON with the right fields and types. If the model returns a tier that is not in our `Literal` enum, Pydantic raises a validation error rather than letting a garbage value flow downstream.
+
+```python
+def route(state: ContactState) -> dict:
+    """Placeholder routing node.
+
+    In later milestones this will check the confidence score and flag
+    low-confidence classifications for human review. For now it simply
+    sets needs_review = False for every contact.
+    """
+    return {"needs_review": False}
+
+
+def output(state: ContactState) -> dict:
+    """Print the classification result for a single contact."""
+    contact = state["contact"]
+    contact_id = contact.get("contact_id", "???")
+    name = contact.get("name", "unknown")
+
+    print(
+        f"  {contact_id} ({name}): "
+        f"{state['classification']} "
+        f"(confidence: {state['confidence']:.2f}) "
+        f"-- {state['reasoning']}"
+    )
+
+    return {}
+```
+
+The `route` node is a deliberate placeholder. It always returns `needs_review: False`. This is scaffolding -- Section 3 replaces it with an actual eval gate. The `output` node just prints. Neither node calls the LLM.
+
+### Wiring the graph
+
+```python
+def build_graph() -> StateGraph:
+    """Construct and compile the classify -> route -> output StateGraph."""
+    graph_builder = StateGraph(ContactState)
+
+    # Add nodes
+    graph_builder.add_node("classify", classify)
+    graph_builder.add_node("route", route)
+    graph_builder.add_node("output", output)
+
+    # Wire edges: START -> classify -> route -> output -> END
+    graph_builder.add_edge(START, "classify")
+    graph_builder.add_edge("classify", "route")
+    graph_builder.add_edge("route", "output")
+    graph_builder.add_edge("output", END)
+
+    return graph_builder.compile()
+```
+
+`START` and `END` are sentinel nodes provided by LangGraph. The compiled graph is a runnable that accepts a `ContactState` dictionary and returns the final state after all nodes have executed.
+
+### Visualizing the graph
+
+```python
+def save_graph_visualization(graph) -> None:
+    """Save the graph as a Mermaid PNG."""
+    png_data = graph.get_graph().draw_mermaid_png()
+    with open("tutorial/assets/graph_basic.png", "wb") as f:
+        f.write(png_data)
+```
+
+![StateGraph visualization showing classify, route, and output nodes in sequence](assets/graph_basic.png)
+
+The visualization confirms the topology: `START -> classify -> route -> output -> END`. Three nodes, linear flow.
+
+### Running the graph
+
+```python
+for row in rows:
+    initial_state: ContactState = {
+        "contact": row,
+        "classification": "",
+        "confidence": 0.0,
+        "reasoning": "",
+        "needs_review": False,
+    }
+
+    final_state = graph.invoke(initial_state)
+```
+
+Each contact is processed independently. The graph receives an initial state, flows through all three nodes, and returns the final state with `classification`, `confidence`, and `reasoning` populated by the LLM.
+
+:::note[Why this matters]
+The classification results are similar to Section 1 -- we have not improved the prompt. What we have improved is the *structure*. We now have confidence scores, reasoning strings, and explicit extension points. When we add an eval gate in Section 3, we will wire it in as a new node without touching the `classify` function.
+:::
+
+To run this section:
+
+```bash
+python sections/section_2_graph.py
+```
+
+---
+
+## Section 3: Eval Gate + LangSmith Evaluation
+
+:::note[Learning Objectives]
+**You will learn:** How to build a proper evaluation pipeline using LangSmith's `evaluate()` API, create labeled datasets, write custom evaluators, and use evaluation results to calibrate a confidence threshold for the eval gate.
+
+**You should be able to:** Create a LangSmith dataset, define custom evaluators (per-example and summary), run an evaluation experiment, and interpret the results to set a data-driven threshold.
+
+**Check yourself:** After running `section_3_eval.py`, open LangSmith and find the `contact-classifier-v1` experiment. What is the overall accuracy? Which contacts did the classifier get wrong?
+:::
+
+### The problem with hardcoded thresholds
+
+Section 2 gives us confidence scores, but does nothing with them. A naive approach would be to pick a threshold -- say, 0.85 -- and auto-approve everything above it. But where does 0.85 come from? A guess. That is the LLM grading its own homework.
+
+A proper evaluation pipeline solves this. Instead of guessing, we:
+
+1. Create a **labeled dataset** with expected tiers (ground truth)
+2. Run the classifier through **LangSmith evaluation** with custom evaluators
+3. Use the evaluation results to **calibrate the threshold** with data
+
+### Step 1: Creating a labeled dataset
+
+LangSmith datasets are collections of input-output pairs. Each example has inputs (the contact record) and reference outputs (the expected tier):
+
+```python
+from langsmith import Client
+
+client = Client()
+dataset_name = "contact-classification-eval"
+
+dataset = client.create_dataset(
+    dataset_name=dataset_name,
+    description="Contact classification evaluation dataset.",
+)
+
+client.create_examples(
+    dataset_name=dataset_name,
+    inputs=[dict(row) for row in rows],          # full contact records
+    outputs=[{"expected_tier": EXPECTED_TIERS[row["contact_id"]]} for row in rows],
+)
+```
+
+This creates a dataset with 10 examples in LangSmith. Each example pairs a contact record with the tier a human reviewer determined is correct. The dataset is reusable -- you can run multiple experiments against it as you iterate on prompts, models, or thresholds.
+
+:::note[Why this matters]
+The labeled dataset is the foundation of systematic evaluation. Without it, you are comparing the LLM's output to... nothing. With it, every experiment measures accuracy against a consistent benchmark. In production, you would grow this dataset over time as reviewers correct misclassifications.
+:::
+
+### Step 2: The target function
+
+The target function is what LangSmith's `evaluate()` calls for each example. It takes the dataset inputs (a contact record) and returns the classifier's prediction:
+
+```python
+def classify_target(inputs: dict) -> dict:
+    """Target function for LangSmith evaluate()."""
+    row_text = "\n".join(f"  {key}: {value}" for key, value in inputs.items())
+
+    prompt = (
+        f"Based on this contact information, classify them into one of these tiers:\n"
+        f"  {', '.join(TIER_LABELS)}\n\n"
+        f"Contact:\n{row_text}\n\n"
+        f"Return the tier, your confidence score (0.0 to 1.0), and brief reasoning."
+    )
+
+    structured_llm = LLM.with_structured_output(ContactClassification)
+    result = structured_llm.invoke(prompt)
+
+    return {
+        "tier": result.tier,
+        "confidence": result.confidence,
+        "reasoning": result.reasoning,
+    }
+```
+
+This is the same classification logic from Section 2, packaged as a standalone function that `evaluate()` can call. The key difference: `evaluate()` calls it once per dataset example and pairs the output with the reference output for scoring.
+
+### Step 3: Custom evaluators
+
+Evaluators are functions that score each prediction. They receive the target function's outputs and the reference outputs from the dataset:
+
+**Tier accuracy** -- did the classifier get the right tier?
+
+```python
+def tier_accuracy(outputs: dict, reference_outputs: dict) -> dict:
+    """Compare predicted tier to expected tier (binary score)."""
+    predicted = outputs.get("tier", "")
+    expected = reference_outputs.get("expected_tier", "")
+    return {
+        "key": "tier_accuracy",
+        "score": 1.0 if predicted == expected else 0.0,
+    }
+```
+
+**Confidence calibration** -- does the confidence score align with correctness?
+
+```python
+def confidence_calibration(outputs: dict, reference_outputs: dict) -> dict:
+    """Check if confidence aligns with correctness.
+
+    Correct + high confidence = good (score = confidence)
+    Wrong + high confidence = bad (score = 1.0 - confidence)
+    """
+    predicted = outputs.get("tier", "")
+    expected = reference_outputs.get("expected_tier", "")
+    conf = outputs.get("confidence", 0.5)
+    correct = predicted == expected
+
+    if correct:
+        return {"key": "confidence_calibration", "score": conf}
+    else:
+        return {"key": "confidence_calibration", "score": 1.0 - conf}
+```
+
+The confidence calibration evaluator penalizes overconfident wrong answers. If the LLM says "Enterprise - High Priority" with 0.92 confidence but the expected tier is "Enterprise - Standard," the calibration score is `1.0 - 0.92 = 0.08`. This makes overconfident misclassifications visible in the evaluation results.
+
+**Overall accuracy** -- a summary evaluator that runs across all examples:
+
+```python
+def overall_accuracy(runs, examples) -> dict:
+    """Compute overall tier accuracy across all examples."""
+    correct = sum(
+        1 for run, example in zip(runs, examples)
+        if run.outputs.get("tier") == example.outputs.get("expected_tier")
+    )
+    return {
+        "key": "overall_accuracy",
+        "score": correct / len(runs) if runs else 0.0,
+    }
+```
+
+:::note[Why this matters]
+Custom evaluators let you measure exactly what matters for your use case. `tier_accuracy` tells you if the classifier is right. `confidence_calibration` tells you if the confidence scores are trustworthy. `overall_accuracy` gives you the headline number. Together, they give you a complete picture that a single hardcoded threshold never could.
+:::
+
+### Step 4: Running the evaluation
+
+With the dataset, target function, and evaluators defined, running the evaluation is a single call:
+
+```python
+from langsmith.evaluation import evaluate
+
+results = evaluate(
+    classify_target,
+    data="contact-classification-eval",
+    evaluators=[tier_accuracy, confidence_calibration],
+    summary_evaluators=[overall_accuracy],
+    experiment_prefix="contact-classifier-v1",
+)
+```
+
+This creates an **experiment** in LangSmith under the prefix `contact-classifier-v1`. The experiment contains:
+
+- One run per dataset example (10 contacts = 10 runs)
+- Per-run evaluator scores (`tier_accuracy`, `confidence_calibration`)
+- Summary scores (`overall_accuracy`)
+- Full traces for each classification (the LLM call, structured output parsing, etc.)
+
+### Interpreting results in the LangSmith UI
+
+Open the LangSmith UI and navigate to **Datasets & Experiments**. Click on `contact-classification-eval` to see:
+
+1. **Experiment table**: Each row is a contact. Columns show the predicted tier, expected tier, and evaluator scores. Sort by `tier_accuracy` to find misclassifications.
+
+2. **Summary metrics**: The `overall_accuracy` score appears at the top. This is your headline accuracy number.
+
+3. **Per-example traces**: Click any row to see the full trace -- the prompt, the LLM response, token counts, and latency. This is where you debug *why* a specific contact was misclassified.
+
+4. **Confidence calibration distribution**: Look for examples where `confidence_calibration` is low. These are the overconfident wrong answers -- the most dangerous failure mode.
+
+### Step 5: Using results to calibrate the threshold
+
+The evaluation results contain both the predicted tier and the confidence score for each contact. We sweep across candidate thresholds to find the one that optimally balances auto-approvals (efficiency) vs caught misclassifications (safety):
+
+```python
+thresholds = [0.70, 0.75, 0.80, 0.85, 0.90]
+
+for threshold in thresholds:
+    auto_approved = [r for r in eval_results if r["confidence"] >= threshold]
+    flagged = [r for r in eval_results if r["confidence"] < threshold]
+    misclass_caught = [r for r in flagged if not r["correct"]]
+    misclass_leaked = [r for r in auto_approved if not r["correct"]]
+    # ... compute F1-like score balancing catch rate and efficiency ...
+```
+
+The sweep produces a table like this:
+
+| Threshold | Auto-approved | Flagged | Misclass. caught | Misclass. leaked |
+|-----------|--------------|---------|-----------------|-----------------|
+| 0.70 | ~9 | ~1 | Few | Several |
+| 0.75 | ~8 | ~2 | Some | Some |
+| 0.80 | ~7 | ~3 | Most | Few |
+| 0.85 | ~6 | ~4 | Most | Very few |
+| 0.90 | ~3 | ~7 | All | None |
+
+The "right" threshold depends on your cost function: how expensive is a misclassification that slips through vs. the cost of human review? The evaluation data makes this a quantitative decision, not a guess.
+
+### The eval gate (now data-driven)
+
+The eval gate node is the same as before -- it checks confidence against a threshold and routes accordingly. The difference is that the threshold is now derived from evaluation data:
+
+```python
+def make_eval_gate(threshold: float):
+    """Create an eval_gate node with the given (data-driven) threshold."""
+
+    def eval_gate(state: ContactState) -> dict:
+        if state["confidence"] >= threshold:
+            return {"needs_review": False, "flagged_for_review": False}
+        else:
+            return {"needs_review": True, "flagged_for_review": True}
+
+    return eval_gate
+```
+
+The graph topology is unchanged:
+
+![Eval gate graph showing conditional routing from eval_gate to auto_output or flagged_output](assets/graph_eval.png)
+
+```python
+def build_graph(threshold: float) -> StateGraph:
+    graph_builder = StateGraph(ContactState)
+
+    graph_builder.add_node("classify", classify)
+    graph_builder.add_node("eval_gate", make_eval_gate(threshold))
+    graph_builder.add_node("auto_output", auto_output)
+    graph_builder.add_node("flagged_output", flagged_output)
+
+    graph_builder.add_edge(START, "classify")
+    graph_builder.add_edge("classify", "eval_gate")
+
+    graph_builder.add_conditional_edges(
+        "eval_gate",
+        route_after_eval,
+        {"auto_output": "auto_output", "flagged_output": "flagged_output"},
+    )
+
+    graph_builder.add_edge("auto_output", END)
+    graph_builder.add_edge("flagged_output", END)
+
+    return graph_builder.compile()
+```
+
+:::note[Why this matters]
+The eval gate still runs at inference time using the LLM's self-reported confidence. What has changed is *how we chose the threshold*. Instead of hardcoding 0.85, we ran an evaluation experiment, measured accuracy at each threshold, and picked the one that best balances our cost function. If the input distribution shifts, we re-run the evaluation and recalibrate. This is how production ML systems operate.
+:::
+
+:::warning[Methodology note]
+The evaluation dataset has n=10 examples. In production, you would want a larger labeled set (50-100+ examples) spanning the full distribution of contacts you expect to see. The methodology here demonstrates the *pattern* -- create dataset, define evaluators, run experiment, calibrate -- not the scale.
+:::
+
+:::tip[Extension challenge]
+Run the evaluation twice with different models (e.g., `gpt-4o-mini` vs `gpt-4o`). Compare the experiments in LangSmith: does the more capable model improve accuracy? Does it change the optimal threshold? The experiment comparison view in LangSmith makes this analysis easy.
+:::
+
+To run this section:
+
+```bash
+# Requires LANGCHAIN_API_KEY for LangSmith evaluation:
+export LANGCHAIN_API_KEY='lsv2-your-key-here'
+
+python sections/section_3_eval.py
+```
+
+---
+
+## Section 4: Human-in-the-Loop Review
+
+:::note[Learning Objectives]
+**You will learn:** How to pause a LangGraph workflow for human review using `interrupt()` and resume it with `Command(resume=...)`.
+
+**You should be able to:** Implement an interrupt/resume cycle and explain why `MemorySaver` is required.
+
+**Check yourself:** In the demo output, identify which contacts were auto-approved vs sent to human review. What did the reviewer override?
+:::
+
+### From flagging to action
+
+Section 3 flags low-confidence classifications, but the graph still runs to completion. There is no actual pause. No human gets a chance to weigh in before the result is finalized.
+
+LangGraph's `interrupt()` primitive changes this. When a node calls `interrupt()`, execution *stops*. The graph saves its state to a checkpointer and waits. An external caller -- a UI, an API endpoint, a CLI script -- inspects the interrupt payload, makes a decision, and resumes the graph with `Command(resume=...)`.
+
+This is the pattern:
+
+```
+graph.invoke(initial_state, config)   # runs until interrupt()
+# ... graph is now paused ...
+graph.invoke(Command(resume=response), config)  # continues from where it stopped
+```
+
+### New state fields
+
+The state grows to accommodate the reviewer's feedback:
+
+```python
+from typing import Optional
+
+class ContactState(TypedDict):
+    """Typed state that flows through the graph."""
+
+    contact: dict
+    classification: str
+    confidence: float
+    reasoning: str
+    needs_review: bool
+    flagged_for_review: bool
+    reviewer_decision: Optional[str]   # tier override from reviewer
+    reviewer_note: Optional[str]       # reviewer's note
+    final_tier: str                    # the authoritative tier after approve/override
+```
+
+Three new fields: `reviewer_decision` (the tier the human approves or overrides to), `reviewer_note` (free-text explanation), and `final_tier` (the authoritative result, whether it came from the LLM or the reviewer).
+
+### The human_review node
+
+```python
+from langgraph.types import interrupt, Command
+
+def human_review(state: ContactState) -> dict:
+    """Pause the graph for human review using interrupt().
+
+    This node presents a structured payload to the caller and suspends
+    execution. When the caller resumes with Command(resume=...), the
+    resume value is returned by interrupt() and used to update state.
+    """
+    review_data = interrupt({
+        "contact": state["contact"],
+        "proposed_tier": state["classification"],
+        "confidence": state["confidence"],
+        "reasoning": state["reasoning"],
+        "message": "Please review this classification and provide your decision.",
+    })
+
+    # After resume, review_data contains the reviewer's response
+    return {
+        "reviewer_decision": review_data.get("approved_tier", state["classification"]),
+        "reviewer_note": review_data.get("reviewer_note", ""),
+    }
+```
+
+The `interrupt()` call does two things:
+
+1. **Surfaces a payload.** The dictionary argument becomes the interrupt payload -- this is what the reviewer sees. It includes the proposed tier, the confidence score, and the LLM's reasoning. This is intentional: giving the reviewer the *why* behind the classification, not just the *what*, enables faster and more accurate review.
+
+2. **Suspends execution.** The function stops at `interrupt()`. It does not reach the `return` statement until the graph is resumed. When `Command(resume=reviewer_response)` is called, `interrupt()` returns `reviewer_response`, and the function continues.
+
+:::warning[Idempotency note]
+`interrupt()` is idempotent by design. If the node is retried (e.g., due to a crash or network failure), the same interrupt payload is presented again. No duplicate side effects occur. This means you do not need to add your own deduplication logic around the interrupt boundary.
+:::
+
+### The finalize node
+
+```python
+def finalize(state: ContactState) -> dict:
+    """Determine the final tier based on whether the contact was auto-approved
+    or overridden by a human reviewer."""
+    reviewer_decision = state.get("reviewer_decision")
+
+    if reviewer_decision:
+        final_tier = reviewer_decision
+    else:
+        final_tier = state["classification"]
+
+    return {
+        "final_tier": final_tier,
+    }
+```
+
+Both paths -- auto-approved and human-reviewed -- converge at `finalize`. This node checks: did a human weigh in? If yes, use their decision. If no, use the LLM's classification. The `final_tier` field is the single source of truth downstream.
+
+### Updated graph topology
+
+```python
+from langgraph.checkpoint.memory import MemorySaver
+
+def build_graph() -> StateGraph:
+    graph_builder = StateGraph(ContactState)
+
+    # Add nodes
+    graph_builder.add_node("classify", classify)
+    graph_builder.add_node("eval_gate", eval_gate)
+    graph_builder.add_node("human_review", human_review)
+    graph_builder.add_node("finalize", finalize)
+
+    # Wire edges
+    graph_builder.add_edge(START, "classify")
+    graph_builder.add_edge("classify", "eval_gate")
+
+    # Conditional edge from eval_gate
+    graph_builder.add_conditional_edges(
+        "eval_gate",
+        route_after_eval,
+        {
+            "finalize": "finalize",
+            "human_review": "human_review",
+        },
+    )
+
+    # human_review flows into finalize after resume
+    graph_builder.add_edge("human_review", "finalize")
+
+    # finalize terminates the graph
+    graph_builder.add_edge("finalize", END)
+
+    # Compile with MemorySaver so interrupt()/resume work across invocations
+    checkpointer = MemorySaver()
+    return graph_builder.compile(checkpointer=checkpointer)
+```
+
+Two critical changes from Section 3:
+
+1. **`MemorySaver` checkpointer.** The `interrupt()` / `Command(resume=...)` cycle requires the graph to persist its state between the first `invoke()` (which pauses) and the second `invoke()` (which resumes). `MemorySaver` stores checkpoints in memory. In production, you would use a persistent checkpointer like `PostgresSaver` or `SqliteSaver`.
+
+2. **Routing targets changed.** The conditional edge from `eval_gate` now routes to `human_review` (not `flagged_output`) for low-confidence cases, and to `finalize` (not `auto_output`) for high-confidence cases. Both paths terminate at `finalize -> END`.
+
+The updated routing function:
+
+```python
+def route_after_eval(state: ContactState) -> str:
+    """Return the next node name based on the eval_gate decision."""
+    if state.get("flagged_for_review", False):
+        return "human_review"
+    else:
+        return "finalize"
+```
+
+![HITL graph showing conditional routing from eval_gate to either finalize or human_review, then to finalize](assets/graph_hitl.png)
+
+### The interrupt/resume cycle
+
+Here is how the caller orchestrates the cycle:
+
+```python
+# Each contact gets its own thread so checkpoints are isolated
+config = {"configurable": {"thread_id": f"contact-{contact_id}"}}
+
+# First invocation -- may hit interrupt if confidence < threshold
+result = graph.invoke(initial_state, config=config)
+
+# Check if the graph is paused at an interrupt
+snapshot = graph.get_state(config)
+
+if snapshot.next:
+    # The graph is paused -- extract the interrupt payload
+    interrupt_payload = None
+    if snapshot.tasks:
+        for task in snapshot.tasks:
+            if hasattr(task, "interrupts") and task.interrupts:
+                interrupt_payload = task.interrupts[0].value
+                break
+
+    # ... present interrupt_payload to the reviewer ...
+    # ... collect the reviewer's decision ...
+
+    reviewer_response = {
+        "approved_tier": expected_tier,  # or the original tier if confirmed
+        "reviewer_note": "Reviewer's explanation here",
+    }
+
+    # Resume the graph with the reviewer's decision
+    result = graph.invoke(Command(resume=reviewer_response), config=config)
+else:
+    # Auto-approved -- graph completed without interrupt
+    pass
+```
+
+Key details:
+
+- **`thread_id`** isolates each contact's checkpoint. Without it, contacts would overwrite each other's state.
+- **`graph.get_state(config).next`** returns the names of the next nodes to execute. If it is non-empty, the graph is paused at an interrupt.
+- **`snapshot.tasks[].interrupts[].value`** contains the interrupt payload that the `human_review` node surfaced.
+- **`Command(resume=reviewer_response)`** is passed to `graph.invoke()` as the first argument (not as initial state). The graph picks up from where it paused.
+
+:::note[Why this matters]
+The `interrupt()` / `Command(resume=...)` pattern is not just a convenience API. It is the foundation for production HITL workflows where the "pause" might last minutes, hours, or days -- waiting for a Slack message, an email response, or a review queue to be processed. The checkpointer ensures the graph survives across those delays.
+:::
+
+:::tip[Extension challenge]
+The demo simulates reviewer decisions by comparing against `EXPECTED_TIERS`. In a real system, you would build a UI that displays the interrupt payload and collects the reviewer's response. Try modifying the demo to accept reviewer input from `stdin` using `input()`.
+:::
+
+To run this section:
+
+```bash
+python sections/section_4_hitl.py
+```
+
+---
+
+## Section 5: LangSmith Tracing
+
+:::note[Learning Objectives]
+**You will learn:** How to add observability to a LangGraph workflow using LangSmith tracing.
+
+**You should be able to:** Configure LangSmith environment variables and identify key metrics in a trace.
+
+**Check yourself:** If you have a LangSmith API key, open the trace for any contact -- how many spans do auto-approved contacts have vs reviewed contacts?
+:::
+
+### Why observability is a governance mechanism
+
+Eval gates catch low-confidence outputs. Human review catches the ones the eval gate flags. But what catches the ones that slip through both? What catches confidence drift when your input distribution changes? What helps you debug a misclassification that happened three days ago?
+
+Tracing does. It is the third governance mechanism, and it works retroactively: every classification, every routing decision, every interrupt payload is recorded and queryable.
+
+### Environment configuration
+
+LangSmith tracing is enabled via environment variables, set **before** any LangChain imports:
+
+```python
+import os
+
+# Set BEFORE any LangChain imports so tracing callbacks register at import time
+os.environ.setdefault("LANGCHAIN_TRACING_V2", "true")
+os.environ.setdefault("LANGCHAIN_PROJECT", "governed-campaign-workflow")
+```
+
+You also need a LangSmith API key:
+
+```bash
+export LANGCHAIN_API_KEY='lsv2-your-key-here'
+```
+
+:::warning[Import order matters]
+The `os.environ.setdefault` calls must appear before `from langchain_openai import ChatOpenAI` and other LangChain imports. LangChain's tracing callbacks are registered at import time. If the environment variables are not set by then, tracing will not activate.
+:::
+
+### Graceful degradation
+
+The workflow should run with or without a LangSmith API key:
+
+```python
+def check_langsmith_config():
+    """Check LangSmith configuration and print status."""
+    tracing_enabled = os.environ.get("LANGCHAIN_TRACING_V2", "").lower() == "true"
+    api_key_set = bool(os.environ.get("LANGCHAIN_API_KEY"))
+
+    if tracing_enabled and api_key_set:
+        project = os.environ.get("LANGCHAIN_PROJECT", "default")
+        print(f"LangSmith tracing: ENABLED (project: {project})")
+    elif tracing_enabled and not api_key_set:
+        print("WARNING: LANGCHAIN_TRACING_V2=true but LANGCHAIN_API_KEY not set.")
+        print("Traces will not be sent. Set your API key to enable tracing:")
+        print("  export LANGCHAIN_API_KEY='your-key'")
+    else:
+        print("LangSmith tracing: DISABLED")
+    return tracing_enabled and api_key_set
+```
+
+This check runs at startup and tells the user exactly what is happening. No silent failures. No mysterious missing traces.
+
+### Metadata enrichment
+
+Every `graph.invoke()` call accepts a `config` dictionary. Adding `metadata` and `run_name` makes traces searchable and readable in the LangSmith UI:
+
+```python
+config = {
+    "configurable": {"thread_id": f"contact-{contact_id}"},
+    "metadata": {
+        "contact_id": contact_id,
+        "contact_name": name,
+        "section": "section_5_traced",
+        "confidence_threshold": CONFIDENCE_THRESHOLD,
+    },
+    "run_name": f"classify-{contact_id}",
+}
+
+result = graph.invoke(initial_state, config=config)
+```
+
+- **`run_name`** gives each graph invocation a human-readable label in the trace UI. Instead of a UUID, you see `classify-C005`.
+- **`metadata`** attaches key-value pairs to the trace. You can filter by `contact_id`, search for all runs at a specific `confidence_threshold`, or correlate traces with external systems.
+
+### What to look for in traces
+
+When you open a trace in the LangSmith UI, here is what to look for:
+
+1. **Run tree.** Each contact gets its own top-level run, with child spans for each graph node. Auto-approved contacts have fewer spans than reviewed contacts.
+
+2. **Latency per node.** The `classify` node contains the LLM API call -- it dominates latency. The `eval_gate` node is pure Python and runs in sub-millisecond time. If `eval_gate` starts showing significant latency, something is wrong.
+
+3. **Token counts.** Visible in the `classify` node's LLM child span. Track these to monitor cost. If token counts spike, your prompts may have grown or your input data changed.
+
+4. **Interrupt boundary.** The `human_review` node shows as a span with the interrupt payload. The span ends when `interrupt()` is called. After `Command(resume=...)`, a new span appears for the resumed execution.
+
+5. **Confidence in metadata.** The `eval_gate` span output shows the `needs_review` and `flagged_for_review` fields. Combined with the confidence threshold in the run metadata, you can audit every routing decision.
+
+6. **Auto-approved vs reviewed contacts.** Auto-approved contacts traverse 3 nodes (`classify -> eval_gate -> finalize`). Reviewed contacts traverse 5 spans across two invocations (`classify -> eval_gate -> human_review` + `human_review -> finalize`). The span count is a quick visual indicator of which path was taken.
+
+7. **Confidence drift.** Over time, if the average confidence score drops or the ratio of flagged-to-auto-approved shifts, your model or your input distribution may have drifted. LangSmith's project-level metrics surface this.
+
+:::note[Why this matters]
+Tracing is not just for debugging. It is the foundation for the trust ladder's next stage: "Supervised Autonomy," where you raise the auto-approval threshold because you can *see* that the system is performing well. Without traces, you are flying blind and can never justify reducing human oversight.
+:::
+
+### The graph is unchanged
+
+The graph definition in Section 5 is identical to Section 4. Tracing is transparent -- it does not require changes to node functions, state definitions, or edge wiring. The LangSmith callbacks registered via environment variables intercept every LangChain operation automatically.
+
+To run this section:
+
+```bash
+# Without tracing (runs fine, prints a warning):
+python sections/section_5_traced.py
+
+# With tracing enabled:
+export LANGCHAIN_API_KEY='lsv2-your-key-here'
+python sections/section_5_traced.py
+```
+
+:::tip[Extension challenge]
+If you have a LangSmith account, run all 10 contacts with tracing enabled. Then open the project in the LangSmith UI and filter for runs where `metadata.contact_id = C005`. Compare the confidence score and reasoning with `C001`. Why does the model report lower confidence for Elena Rodriguez?
+:::
+
+---
+
+## Section 5.5: Failure Mode Catalog
+
+:::note[Learning Objectives]
+**You will learn:** Common failure modes in LLM-powered classification workflows and how this tutorial's mechanisms address them.
+
+**You should be able to:** Map each failure mode to a specific mitigation mechanism in the workflow.
+
+**Check yourself:** For each failure mode, point to the specific line of code or configuration that addresses it.
+:::
+
+Every LLM-powered workflow has predictable failure modes. The value of governance is not eliminating failures -- it is ensuring they are *caught, surfaced, and handled* before they cause harm. This catalog documents the failure modes this tutorial is designed to address.
+
+:::warning[Failure Mode: Overconfident Misclassification]
+**What happens:** The LLM returns a high confidence score on the wrong tier. For example, classifying a procurement specialist at a $95M company as "Enterprise - High Priority" with 0.92 confidence, when the role has no decision-making authority.
+
+**Why it happens:** LLM confidence scores are not calibrated probabilities. They are the model's self-assessment, which can be systematically biased toward revenue and company size signals while underweighting role authority.
+
+**Mitigation in this workflow:** The LangSmith evaluation pipeline (Section 3) measures this directly via the `confidence_calibration` evaluator. Overconfident wrong answers receive a low calibration score (e.g., 0.92 confidence on a wrong answer scores `1.0 - 0.92 = 0.08`). The threshold sweep then shows how many misclassifications leak through at each threshold, making the tradeoff quantitative. For overconfident cases that still pass the gate at runtime, LangSmith traces (Section 5) enable retroactive auditing.
+
+**Key code:** `confidence_calibration` evaluator and `threshold_sweep` function in `section_3_eval.py`
+:::
+
+:::warning[Failure Mode: Schema-Valid but Semantically Wrong]
+**What happens:** The LLM's output parses correctly against the Pydantic schema -- it returns a valid tier, a float confidence, and a string reasoning -- but the tier does not match the reasoning. For example: the reasoning says "small company with limited budget" but the tier says "Enterprise - High Priority."
+
+**Why it happens:** Structured output constrains the *format* of the response, not the *coherence* between fields. The model can satisfy the schema while being internally inconsistent.
+
+**Mitigation in this workflow:** The human review payload (Section 4) includes the `reasoning` field alongside the `proposed_tier`. The reviewer can cross-check: does the reasoning support the tier? If not, they override. This is why the `interrupt()` payload includes `reasoning` -- it is not metadata, it is a review tool.
+
+**Key code:** `human_review` function in `section_4_hitl.py`, line: `review_data = interrupt({...,"reasoning": state["reasoning"],...})`
+:::
+
+:::warning[Failure Mode: Stale Threshold vs Drifted Inputs]
+**What happens:** The confidence threshold was tuned on an initial dataset, but the input distribution changes over time. New contacts come from a different segment, have different field patterns, or trigger different model behaviors. The threshold that was well-calibrated last month now flags too many or too few contacts.
+
+**Why it happens:** LLM behavior is not stationary. Prompt-model interactions can shift with model updates, and input distributions shift with business changes (new marketing campaigns, new geographies, new product lines).
+
+**Mitigation in this workflow:** Re-run the LangSmith evaluation experiment (Section 3) periodically against new labeled examples. Compare experiments in the LangSmith UI to detect accuracy drift. The threshold sweep automatically recommends a new threshold if the optimal value has shifted. LangSmith traces (Section 5) complement this by surfacing confidence distributions over time -- the `confidence_threshold` in trace metadata lets you correlate threshold settings with outcome quality.
+
+**Key code:** `run_evaluation` + `threshold_sweep` in `section_3_eval.py`; `config["metadata"]["confidence_threshold"]` in `section_5_traced.py`
+:::
+
+:::warning[Failure Mode: Duplicate Side Effects on Resume Misuse]
+**What happens:** A caller invokes `Command(resume=...)` multiple times for the same interrupted graph, potentially causing duplicate downstream effects (double-counting a contact, sending duplicate notifications, or corrupting the final tier).
+
+**Why it happens:** In a distributed system, network retries, user double-clicks, or bugs in the orchestration layer can trigger multiple resume calls.
+
+**Mitigation in this workflow:** LangGraph's `interrupt()` is idempotent by design. If the `human_review` node is retried, the same interrupt payload is presented again without executing any code between the function entry and the `interrupt()` call. The graph's checkpointer ensures that resuming from the same checkpoint produces the same state transition. Document and enforce a single-resume pattern: one `Command(resume=...)` per interrupted thread.
+
+**Key code:** `interrupt()` call in `human_review` function; `MemorySaver` checkpointer in `build_graph`
+:::
+
+---
+
+## What's Next
+
+This tutorial builds to Stage 2 of the trust ladder: Guarded Automation. Here is where to go from here:
+
+### Deepen your evaluation practice
+- [LangSmith Evaluation Documentation](https://docs.smith.langchain.com/evaluation) -- Section 3 introduced custom evaluators and a single experiment. The full evaluation docs cover regression testing, CI/CD integration, comparison experiments, and annotation queues for growing your labeled dataset over time.
+
+### Scale to multi-agent patterns
+- [LangGraph Multi-Agent Documentation](https://langchain-ai.github.io/langgraph/concepts/multi_agent/) -- when your workflow grows beyond a single classification task (e.g., classification + enrichment + outreach drafting), multi-agent patterns let you compose specialized sub-graphs.
+
+### Deploy to production
+- [LangGraph Platform Deployment Guide](https://langchain-ai.github.io/langgraph/concepts/deployment_options/) -- move from `MemorySaver` to a persistent checkpointer, add authentication to your HITL endpoints, and run the graph as a service with LangGraph Platform or self-hosted infrastructure.
+
+### Climb the trust ladder
+- **Stage 3 (Supervised Autonomy):** Raise the auto-approval threshold as your LangSmith traces confirm high accuracy. Shift human review from "review every flagged contact" to "audit a random sample."
+- **Stage 4 (Full Autonomy):** Define policy rules that the system enforces automatically. Humans intervene only on policy violations. This requires the evaluation and observability infrastructure you built in Sections 3-5.

@@ -1,0 +1,6 @@
+langchain==1.2.10
+langgraph==1.0.8
+langchain-openai==1.1.10
+langsmith==0.7.3
+pydantic==2.12.5
+python-dotenv==1.0.1
